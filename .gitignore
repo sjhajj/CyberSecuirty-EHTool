@@ -4,153 +4,37 @@ __pycache__/
 *$py.class
 *.so
 .Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-
-# Virtual environments
-.venv/
 venv/
+.venv/
 env/
 ENV/
-.python-version
+dist/
+build/
+*.egg-info/
 
-# uv / poetry
-.uv/
-.pdm-python
-.pdm.toml
-poetry.lock
+# Environment variables (contains API keys)
+.env
+.env.local
+.env.*.local
 
-# Testing / coverage
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.pytest_cache/
-htmlcov/
+# Logs and data
+*.log
+agent_log.txt
+*.db
+*.sqlite
 
-# Type checking
-.mypy_cache/
-.dmypy.json
-dmypy.json
-.pyre/
-.pytype/
-.ruff_cache/
-
-# IDE / editor
+# IDE files
 .vscode/
 .idea/
 *.swp
 *.swo
-*~
+
+# OS files
 .DS_Store
-
-# OS
 Thumbs.db
-ehthumbs.db
-Desktop.ini
 
-# Environment / secrets — never commit
-.env
-.env.*
-!.env.example
-*.pem
+# DeepRak specific
 *.key
-*.p12
-*.pfx
-*.crt
-*.cer
-*.der
-*.csr
-*.jks
-*.keystore
-*.token
-*.secret
-secrets.json
-secrets.yaml
-credentials.json
-credentials.yaml
-auth.json
-auth.yaml
-api_keys.*
-api-keys.*
-# SSH key files (any) — never commit even by accident
-id_rsa*
-id_ed25519*
-id_ecdsa*
-id_dsa*
-known_hosts
-authorized_keys
-# Cloud-provider credential locations
-.aws/
-.azure/
-.gcp/
-.gcloud/
-service-account*.json
-gcp-credentials*.json
-# LLM / model gateway local configs (frequently contain API keys)
-litellm_config.yaml
-litellm_config.yml
-litellm.yaml
-.litellm/
-# Database / persisted state files
-*.db
-*.sqlite
-*.sqlite3
-*.duckdb
-
-# Local notes / scratch (gitignored — workspace-local only)
-.scratch/
-NOTES.local.md
-TODO.local.md
-*.local.md
-*.draft.md
-local/
-
-# Sensitivity-gate scaffolding (maintainer-private — NEVER commit).
-# These files contain or implement private content-leak detection rules
-# specific to the maintainer's environment. They have no place in the
-# public repo.
-.sensitivity-patterns.local
-*.sensitivity-patterns.local
-scripts/sensitivity_check.sh
-.github/workflows/anonymization.yml
-.banned-tokens.local
-.private-tokens
-.private-tokens.local
-
-# Build artifacts / OS / editor swap files
-*.log
-*.pid
-*.sock
-*.bak
-*.swp
-*.swo
-*~
-.~lock.*
-
-# OS metadata
-.DS_Store
-Thumbs.db
-ehthumbs.db
-Desktop.ini
+*.p
+em
+.ollama/

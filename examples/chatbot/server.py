@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import re
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -26,6 +28,44 @@ from pydantic import BaseModel
 
 from deeprak.delegate import LiteLLMAdapter, ModelTier, TaskClassifier, TaskType, TierConfig
 
+# Import your Kali tools
+from tools.kali_tools import run_command, nmap_scan, gobuster_dir
+from tools.safety_config import is_command_safe
+
+
+# --- Conversation Memory ---
+conversation_store: dict[str, list[dict[str, str]]] = {}
+
+def get_conversation_history(session_id: str) -> list[dict[str, str]]:
+    """Get conversation history for a session, or create new."""
+    if session_id not in conversation_store:
+        system_prompt = """You are a cybersecurity AI assistant. You can use tools to help with security tasks.
+If you need to perform a security action, respond with a JSON object in this format:
+{"tool": "tool_name", "arguments": {"arg1": "value1", "arg2": "value2"}}
+
+Available tools:
+- nmap_scan: {"target": "IP or hostname", "options": "nmap flags (default: -sV)"}
+- gobuster_dir: {"url": "http://target.com", "wordlist": "path to wordlist (default: /usr/share/wordlists/dirb/common.txt)"}
+- run_command: {"command": "any system command"}
+
+If you don't need a tool, respond with a normal text message explaining your reasoning or giving advice.
+
+IMPORTANT: Remember the target IP, services found, and all previous context from the conversation."""
+        
+        conversation_store[session_id] = [
+            {"role": "system", "content": system_prompt}
+        ]
+    
+    return conversation_store[session_id]
+
+def update_conversation(session_id: str, role: str, content: str):
+    """Add a message to the conversation history."""
+    history = get_conversation_history(session_id)
+    history.append({"role": role, "content": content})
+    
+    # Limit history to prevent context overflow (system + last 10 exchanges)
+    if len(history) > 21:  # 1 system + 10 user + 10 assistant
+        conversation_store[session_id] = [history[0]] + history[-20:]
 
 def _split_models(env_var: str) -> list[str]:
     raw = os.environ.get(env_var, "")
@@ -42,10 +82,66 @@ def _require_env(name: str) -> str:
     return value
 
 
+def execute_tool(tool_name: str, arguments: dict) -> str:
+    """A simple router for the agent to call your tools."""
+    if tool_name == "nmap_scan":
+        print(f"[INFO] Executing nmap scan on {arguments.get('target')}")
+        return nmap_scan(target=arguments.get("target"), options=arguments.get("options", "-sV"))
+    elif tool_name == "gobuster_dir":
+        print(f"[INFO] Executing gobuster on {arguments.get('url')}")
+        return gobuster_dir(url=arguments.get("url"), wordlist=arguments.get("wordlist", "/usr/share/wordlists/dirb/common.txt"))
+    elif tool_name == "run_command":
+        command = arguments.get("command", "")
+        if not is_command_safe(command):
+            return f"Error: Command '{command}' blocked by safety policy."
+        print(f"[INFO] Auto-approved: '{command}'")
+        return run_command(command=command)
+    else:
+        return f"Error: Tool '{tool_name}' not found."
+
+
+def _parse_tool_call(response_text: str) -> tuple[str | None, dict | None]:
+    """Aggressively parse tool calls from various response formats."""
+    patterns = [
+        r'\{[^{}]*"tool"[^{}]*"arguments"[^{}]*\}',
+        r'```(?:json)?\s*(\{.*?\})\s*```',
+        r'"tool"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:\s*(\{[^}]+\})',
+        r'\{[^{}]*"tool"\s*:\s*"([^"]+)"[^{}]*"arguments"\s*:\s*\{([^}]+)\}\s*\}',
+    ]
+    
+    for pattern in patterns:
+        matches = re.findall(pattern, response_text, re.DOTALL)
+        if matches:
+            for match in matches:
+                try:
+                    if isinstance(match, tuple):
+                        json_str = f'{{"tool":"{match[0]}","arguments":{{{match[1]}}}}}'
+                    else:
+                        json_str = match if isinstance(match, str) else match[0]
+                    
+                    data = json.loads(json_str)
+                    if isinstance(data, dict) and "tool" in data:
+                        tool_name = data.get("tool")
+                        arguments = data.get("arguments", {})
+                        if tool_name in ["nmap_scan", "gobuster_dir", "run_command"]:
+                            return tool_name, arguments
+                except (json.JSONDecodeError, TypeError, IndexError) as e:
+                    print(f"[DEBUG] Parse attempt failed: {e}")
+                    continue
+    
+    tool_match = re.search(r'(nmap_scan|gobuster_dir|run_command)\s*(?:tool)?\s*(?:with|on|target)?\s*"?([^"\s]+)"?', response_text, re.IGNORECASE)
+    if tool_match:
+        tool_name = tool_match.group(1).lower()
+        target = tool_match.group(2)
+        if tool_name in ["nmap_scan", "gobuster_dir", "run_command"]:
+            return tool_name, {"target": target, "options": "-sV" if tool_name == "nmap_scan" else ""}
+    
+    return None, None
+
+
+# --- Configuration ---
 GATEWAY_URL: str = _require_env("DEEPRAK_GATEWAY_URL")
 API_KEY: str = _require_env("DEEPRAK_API_KEY")
-# Optional: override for providers whose OpenAI-compat endpoint is at a
-# non-standard path (e.g. Gemini direct: /v1beta/openai/chat/completions).
 GATEWAY_PATH: str = os.environ.get("DEEPRAK_GATEWAY_PATH", "/v1/chat/completions")
 
 _MODELS_SMALL = _split_models("DEEPRAK_MODEL_SMALL")
@@ -69,12 +165,15 @@ HOST: str = os.environ.get("DEEPRAK_HOST", "127.0.0.1")
 PORT: int = int(os.environ.get("DEEPRAK_PORT", "8000"))
 
 classifier = TaskClassifier()
+
+# --- Create adapter WITHOUT timeout parameter ---
 adapter = LiteLLMAdapter(
     base_url=GATEWAY_URL,
     api_key=API_KEY,
     chat_completions_path=GATEWAY_PATH,
 )
 
+# --- FastAPI App Setup ---
 app = FastAPI(title="DeepRak Chatbot Example")
 
 app.add_middleware(
@@ -96,8 +195,10 @@ async def index() -> FileResponse:
 class ChatRequest(BaseModel):
     message: str
     tier_override: str | None = None
+    session_id: str | None = "default"  # Add session_id for conversation memory
 
 
+# --- Helper Functions ---
 def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
@@ -128,7 +229,6 @@ def _is_retryable(exc: Exception) -> bool:
 
 
 def _extract_text_and_usage(raw: dict[str, Any]) -> tuple[str, int, int]:
-    """Pull the response text + token counts out of an OpenAI-format reply."""
     choices = raw.get("choices") or []
     content = ""
     if choices and isinstance(choices[0], dict):
@@ -144,29 +244,51 @@ def _extract_text_and_usage(raw: dict[str, Any]) -> tuple[str, int, int]:
     return content, prompt_tokens, completion_tokens
 
 
+def summarize_scan_result(raw_output: str) -> str:
+    """Extract key information from scan output to reduce token usage."""
+    lines = raw_output.split('\n')
+    important = []
+    
+    for line in lines:
+        if any(key in line.lower() for key in ['port', 'open', 'tcp', 'http', 'ssh', 'service', 'version', 'nmap']):
+            important.append(line)
+    
+    if len(important) > 50:
+        important = important[:50]
+        important.append("... [truncated for performance]")
+    
+    return '\n'.join(important) if important else raw_output[:5000]
+
+
+# --- Main Chat Stream ---
 async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
     task_type, confidence = classifier.classify_with_confidence(req.message)
-    yield _step(
-        "classifier",
-        {"task_type": task_type.value, "confidence": confidence},
-    )
+    yield _step("classifier", {"task_type": task_type.value, "confidence": confidence})
 
     tier, reason = _resolve_tier(task_type, req.tier_override)
     yield _step("tier_selected", {"tier": tier.name.lower(), "reason": reason})
 
     tier_config = TIER_CONFIGS[tier]
     models = [tier_config.primary_model(), *tier_config.fallback_models()]
-    messages = [{"role": "user", "content": req.message}]
+    
+    # Get session ID (use default if not provided)
+    session_id = req.session_id if req.session_id else "default"
+    
+    # Get conversation history
+    messages = get_conversation_history(session_id)
+    
+    # Add the new user message
+    messages.append({"role": "user", "content": req.message})
+    
+    # Also add to history for tracking
+    update_conversation(session_id, "user", req.message)
 
     previous_model: str | None = None
     last_exc: Exception | None = None
 
     for attempt_index, model_id in enumerate(models, start=1):
         if previous_model is not None:
-            yield _step(
-                "fallback_used",
-                {"failed_model": previous_model, "fallback_model": model_id},
-            )
+            yield _step("fallback_used", {"failed_model": previous_model, "fallback_model": model_id})
 
         yield _step("model_call_start", {"model": model_id, "attempt": attempt_index})
 
@@ -189,6 +311,9 @@ async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
         latency_ms = int((time.monotonic() - t0) * 1000)
         content, prompt_tokens, completion_tokens = _extract_text_and_usage(raw)
 
+        # Save assistant response to conversation history
+        update_conversation(session_id, "assistant", content)
+
         yield _step(
             "model_call_done",
             {
@@ -200,6 +325,76 @@ async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
             },
         )
 
+        print(f"\n[DEBUG] === FULL RESPONSE CONTENT ===")
+        print(repr(content))
+        print("[DEBUG] ==============================\n")
+
+        tool_name, tool_args = _parse_tool_call(content)
+        print(f"[DEBUG] Parsed tool: {tool_name}, Args: {tool_args}")
+
+        if tool_name and tool_args:
+            yield _step("tool_execution", {"tool": tool_name, "arguments": tool_args})
+            
+            tool_result = execute_tool(tool_name, tool_args)
+            
+            # Save tool result to history
+            update_conversation(session_id, "user", f"Tool execution result: {tool_result[:2000]}...")
+            
+            if tool_name in ["nmap_scan", "gobuster_dir"]:
+                tool_result = summarize_scan_result(tool_result)
+            
+            yield _step("tool_result", {"tool": tool_name, "result": tool_result[:500] + ("..." if len(tool_result) > 500 else "")})
+            
+            messages.append({"role": "assistant", "content": content})
+            messages.append({"role": "user", "content": f"Tool execution result: {tool_result}\n\nPlease provide a concise summary of the key findings."})
+            
+            # Final response with retry logic
+            try:
+                final_raw = None
+                for attempt in range(3):
+                    try:
+                        final_raw = await adapter.acomplete(
+                            model=model_id,
+                            messages=messages,
+                            max_tokens=tier_config.max_tokens,
+                            temperature=tier_config.temperature,
+                        )
+                        break
+                    except (httpx.TimeoutException, httpx.ConnectError) as e:
+                        print(f"[WARN] Attempt {attempt+1} failed: {e}")
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(2)
+                    except Exception as e:
+                        print(f"[WARN] Unexpected error in attempt {attempt+1}: {e}")
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(2)
+                
+                final_content, _, _ = _extract_text_and_usage(final_raw)
+                
+                # Save final response to history
+                update_conversation(session_id, "assistant", final_content)
+                
+                yield _sse(
+                    {
+                        "type": "response",
+                        "content": final_content,
+                        "model": model_id,
+                        "tier": tier.name.lower(),
+                        "task_type": task_type.value,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "latency_ms": latency_ms,
+                        "attempts": attempt_index,
+                        "tool_used": tool_name,
+                    }
+                )
+                return
+            except Exception as e:
+                yield _sse({"type": "error", "message": f"Error processing tool result: {e}"})
+                return
+        
         yield _sse(
             {
                 "type": "response",
@@ -226,6 +421,7 @@ async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
     )
 
 
+# --- FastAPI Endpoints ---
 @app.post("/chat")
 async def chat(req: ChatRequest) -> StreamingResponse:
     return StreamingResponse(
