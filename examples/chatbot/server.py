@@ -46,7 +46,10 @@ If you need to perform a security action, respond with a JSON object in this for
 Available tools:
 - nmap_scan: {"target": "IP or hostname", "options": "nmap flags (default: -sV)"}
 - gobuster_dir: {"url": "http://target.com", "wordlist": "path to wordlist (default: /usr/share/wordlists/dirb/common.txt)"}
-- run_command: {"command": "any system command"}
+- run_command: {"command": "one approved command without shell pipes, redirects, or chaining"}
+
+After receiving a tool result, continue with another tool call when more evidence is needed.
+Do not use shell pipelines such as `| head`; command output is limited automatically.
 
 If you don't need a tool, respond with a normal text message explaining your reasoning or giving advice.
 
@@ -351,7 +354,7 @@ async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
             # Final response with retry logic
             try:
                 final_raw = None
-                for attempt in range(3):
+                for attempt in range(8):
                     try:
                         final_raw = await adapter.acomplete(
                             model=model_id,
@@ -362,16 +365,55 @@ async def _chat_stream(req: ChatRequest) -> AsyncGenerator[str, None]:
                         break
                     except (httpx.TimeoutException, httpx.ConnectError) as e:
                         print(f"[WARN] Attempt {attempt+1} failed: {e}")
-                        if attempt == 2:
+                        if attempt == 7:
                             raise
                         await asyncio.sleep(2)
                     except Exception as e:
                         print(f"[WARN] Unexpected error in attempt {attempt+1}: {e}")
-                        if attempt == 2:
+                        if attempt == 7:
                             raise
                         await asyncio.sleep(2)
                 
                 final_content, _, _ = _extract_text_and_usage(final_raw)
+
+                # Continue bounded tool-use turns when the model requests a
+                # follow-up instead of stopping after the first tool result.
+                next_tool, next_args = _parse_tool_call(final_content)
+                if next_tool and next_args and attempt < 5:
+                    yield _step(
+                        "tool_execution",
+                        {"tool": next_tool, "arguments": next_args, "round": attempt + 1},
+                    )
+                    next_result = execute_tool(next_tool, next_args)
+                    if next_tool in ["nmap_scan", "gobuster_dir"]:
+                        next_result = summarize_scan_result(next_result)
+                    update_conversation(
+                        session_id,
+                        "user",
+                        f"Tool execution result: {next_result[:2000]}...",
+                    )
+                    yield _step(
+                        "tool_result",
+                        {
+                            "tool": next_tool,
+                            "result": next_result[:500]
+                            + ("..." if len(next_result) > 500 else ""),
+                            "round": attempt + 1,
+                        },
+                    )
+                    messages.append({"role": "assistant", "content": final_content})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Tool execution result: {next_result}\n\n"
+                                "Continue investigating if needed. Use another approved "
+                                "tool call without shell pipes or chaining, otherwise "
+                                "summarize the key findings."
+                            ),
+                        }
+                    )
+                    continue
                 
                 # Save final response to history
                 update_conversation(session_id, "assistant", final_content)
